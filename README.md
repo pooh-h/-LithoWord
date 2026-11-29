@@ -10,11 +10,16 @@
 
 Releases 里的 `LithoWord-vX.Y.Z-win.zip` 是**打包好的 exe**：解压 → 双击 `LithoWord.exe`，不需要 Python、不需要装任何东西。
 
-- 包里有 `LithoWord.exe` + `data\dict.sqlite`（77 万条离线词典，93 MB）+ `使用说明.txt`。
+- 包里有 `LithoWord.exe` + `_internal\` + `data\dict.sqlite`（77 万条离线词典，93 MB）+ `使用说明.txt`。
 - 双击后会自动起一个无地址栏的应用窗口（用系统里的 Edge），关掉窗口助手就退出。
 - 数据落在 exe 旁边的 `data\store.json`；开界面时和 `localStorage` 对一次账，谁新用谁。
+- **是「文件夹版」不是单文件**（v1.5.1 起）：PyInstaller `--onedir` 打包，启动时不用把自己解压进系统临时目录。
+  单文件版在部分环境会报「无法创建临时文件」而启动不了，所以去掉了；代价是多了个 `_internal\` 文件夹，
+  好处是启动更快、更不容易被杀毒软件盯上。
+- `data` 目录写不进去时（比如解压到了 `C:\Program Files`，或在压缩包里直接双击 exe），
+  程序会弹一个说明窗口告诉你具体是哪个路径、该怎么挪，而不是闪一下就没。
 - 自己从源码重新打一个：`powershell -ExecutionPolicy Bypass -File tools\build_exe.ps1`
-  （需要 `pip install pyinstaller`；产物在 `.tmp\dist\` 与 `.tmp\pkg\LithoWord\`）
+  （需要 `pip install pyinstaller`；产物在 `.tmp\dist\` 与 `.tmp\pkg\LithoWord\`，加 `-OneFile` 可打单文件版做对比）
 
 ---
 

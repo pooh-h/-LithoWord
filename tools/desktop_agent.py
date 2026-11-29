@@ -49,7 +49,7 @@ CONFIG_PATH = CFG_DIR / "agent_config.json"
 PID_PATH = CFG_DIR / "agent.pid"
 LOG_PATH = CFG_DIR / "agent.log"
 STORE_PATH = DATA_DIR / "store.json"          # 生词本的本地副本（浏览器清缓存也不丢）
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 WINDOW_MODE = FROZEN or os.environ.get("LITHO_WINDOW") == "1"
 
 # 离线词典（ECDICT，由 tools/dict_build.py 生成）
@@ -998,6 +998,41 @@ def page_watchdog():
             pass
 
 
+def alert(title, text):
+    """没控制台的 exe 里也要能把话说明白。"""
+    try:
+        ctypes.windll.user32.MessageBoxW(None, text, title, 0x10)
+    except Exception:
+        pass
+
+
+def zip_launch_hint():
+    """判断是不是「在压缩包里直接双击」——那种情况下 exe 跑在临时目录里。"""
+    try:
+        p = str(EXE_DIR).lower()
+        tmp = os.environ.get("TEMP") or os.environ.get("TMP") or ""
+        if ".zip" in p:
+            return True
+        if tmp and p.startswith(tmp.lower().replace("\\", "/")) and "temp" in p:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def ensure_writable():
+    """data 目录必须能写；不能写就返回原因，让 main 弹窗说清楚。"""
+    try:
+        for d in (DATA_DIR, DATA_DIR / "cache", CFG_DIR):
+            d.mkdir(parents=True, exist_ok=True)
+        probe = DATA_DIR / ".write-test"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
+
+
 def main():
     if os.name == "nt":
         try:
@@ -1005,11 +1040,17 @@ def main():
         except Exception:
             pass
 
-    for d in (DATA_DIR, DATA_DIR / "cache", CFG_DIR):
-        try:
-            d.mkdir(parents=True, exist_ok=True)
-        except Exception:
-            pass
+    ok, why = ensure_writable()
+    if not ok:
+        tip = ("检测到你可能是在压缩包里直接双击 exe（或解压到了只读目录）。\n"
+               "请把整个文件夹解压到 D 盘之类可写的位置，再双击 LithoWord.exe。\n\n"
+               if zip_launch_hint() else
+               "请把整个文件夹换到可写的位置（例如 D:\\LithoWord），再双击 LithoWord.exe。\n\n")
+        alert("岩语 LithoWord 无法启动",
+              "程序需要在它旁边的 data 文件夹里保存生词和词典，但这个位置写不进去。\n\n"
+              + tip +
+              "具体错误：%s\n数据目录：%s" % (why, DATA_DIR))
+        return 2
 
     PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
     atexit.register(cleanup)
