@@ -1,6 +1,6 @@
 {
   "port": 8737,
-  "hotkey": "ctrl+alt+w",
+  "hotkey": "doubleTab",
   "doubleTabMs": 420,
   "maxInbox": 30,
   "openBrowser": true,

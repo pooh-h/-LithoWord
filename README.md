@@ -2,7 +2,19 @@
 
 > 地质学与矿物学的专业词汇工作台。读 Zotero、看视频时连按两次 Tab，把生词连同原句一起收进来；自动还原词形、判断学科、拆词根、配例句，然后用固定的间隔阶梯（1/2/4/7/15/30/60 天）在最合适的时候让你再见它一面。
 
-纯本地：数据存在浏览器 `localStorage`，不上传；Zotero 只读你主动导出的题录，不碰数据库。
+纯本地：数据存在浏览器 `localStorage`，同时每次改动自动写一份 `data\store.json` 到本地，不上传；Zotero 只读你主动导出的题录，不碰数据库。
+
+---
+
+## 零、桌面版（不想装 Python 就下这个）
+
+Releases 里的 `LithoWord-vX.Y.Z-win.zip` 是**打包好的 exe**：解压 → 双击 `LithoWord.exe`，不需要 Python、不需要装任何东西。
+
+- 包里有 `LithoWord.exe` + `data\dict.sqlite`（77 万条离线词典，93 MB）+ `使用说明.txt`。
+- 双击后会自动起一个无地址栏的应用窗口（用系统里的 Edge），关掉窗口助手就退出。
+- 数据落在 exe 旁边的 `data\store.json`；开界面时和 `localStorage` 对一次账，谁新用谁。
+- 自己从源码重新打一个：`powershell -ExecutionPolicy Bypass -File tools\build_exe.ps1`
+  （需要 `pip install pyinstaller`；产物在 `.tmp\dist\` 与 `.tmp\pkg\LithoWord\`）
 
 ---
 
@@ -117,6 +129,12 @@ python tools/dict_build.py --check  # 只看状态
 
 想完全离线就把这个开关关掉，那时只有 `data/dict.sqlite` 在工作。
 
+### 剑桥词典「想了解更多 ↗」
+
+离线库和有道都补完之后，生词详情、收录弹窗、复习卡背面、词库条目和元素详情里，都有一行 **想了解更多 ↗**，点开会在浏览器里打开 `dictionary.cambridge.org` 查这个词（英汉简体版）。
+
+剑桥的释义、例句和真人音标是公认最全的，但它**禁止程序抓取**：脚本请求（哪怕带着完整浏览器头）一律被 Cloudflare 挡回 403，所以这里只做跳转链接，不会把剑桥的内容自动抄进生词本。联网点开就能看到完整条目。
+
 ### 13 个领域 / 7 种场景
 
 矿物学、岩石学、构造地质学、地层与古生物、地球化学、矿床与经济地质、地球物理、水文与环境地质、沉积与盆地、野外与制图、分析与实验、能源地质、通用学术。
@@ -205,16 +223,19 @@ python tools/dict_build.py --check  # 只看状态
 │  ├─ app.js                  # 视图、路由、卡片墙、导入导出、助手通信、离线 + 有道词典
 │  └─ app.ico                 # 桌面图标
 ├─ tools/
-│  ├─ desktop_agent.py        # 零依赖取词助手（静态站 + 键盘钩子 + 词典接口）
+│  ├─ desktop_agent.py        # 零依赖取词助手（静态站 + 键盘钩子 + 词典接口 + store.json）
 │  ├─ launch.ps1              # 启动器：找 Python → 后台起助手 → 等就绪 → 开网页（失败弹窗）
+│  ├─ build_exe.ps1           # 打包成 LithoWord.exe（PyInstaller，一条命令）
 │  ├─ dict_build.py           # 下载 ECDICT 并建 data/dict.sqlite
-│  ├─ agent_config.json       # 端口 / 快捷键 / 阈值
+│  ├─ agent_config.json       # 端口 / 快捷键 / 阈值 / 关网页退出
 │  ├─ 取词助手.bat             # 控制台模式，能看到日志
 │  └─ make_shortcut.ps1       # 生成桌面快捷方式（指向 launch.ps1，无黑框）
 ├─ data/                     # 运行时生成
 │  ├─ dict.sqlite            # 离线词典（77 万条，约 93 MB）
+│  ├─ store.json             # 生词本本地副本（每次改动自动写）
 │  └─ cache/                 # 有道查询缓存、启动器日志 launcher.log
 ├─ tests/core.test.js         # 63 项核心逻辑测试
+├─ 使用说明.txt                # 打包 exe 时随包发出的用户说明
 ├─ 启动.bat
 ├─ 停止取词助手.bat
 └─ 创建桌面快捷方式.bat

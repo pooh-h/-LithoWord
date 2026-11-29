@@ -33,14 +33,28 @@ from urllib.parse import urlparse, parse_qs, quote
 import urllib.request
 
 APP_DIR = Path(__file__).resolve().parent.parent
-CONFIG_PATH = Path(__file__).resolve().parent / "agent_config.json"
-PID_PATH = Path(__file__).resolve().parent / "agent.pid"
-LOG_PATH = Path(__file__).resolve().parent / "agent.log"
-VERSION = "1.4.0"
+# 打包成 exe（PyInstaller）之后：静态资源在临时解包目录 _MEIPASS，
+# 用户数据（词典、缓存、生词本）放在 exe 旁边的 data/ 里，方便备份和搬走。
+FROZEN = bool(getattr(sys, "frozen", False))
+if FROZEN:
+    EXE_DIR = Path(sys.executable).resolve().parent
+    APP_DIR = Path(getattr(sys, "_MEIPASS", str(EXE_DIR)))
+    DATA_DIR = EXE_DIR / "data"
+    CFG_DIR = DATA_DIR
+else:
+    DATA_DIR = APP_DIR / "data"
+    CFG_DIR = Path(__file__).resolve().parent
+
+CONFIG_PATH = CFG_DIR / "agent_config.json"
+PID_PATH = CFG_DIR / "agent.pid"
+LOG_PATH = CFG_DIR / "agent.log"
+STORE_PATH = DATA_DIR / "store.json"          # 生词本的本地副本（浏览器清缓存也不丢）
+VERSION = "1.5.0"
+WINDOW_MODE = FROZEN or os.environ.get("LITHO_WINDOW") == "1"
 
 # 离线词典（ECDICT，由 tools/dict_build.py 生成）
-DICT_DB = APP_DIR / "data" / "dict.sqlite"
-DICT_PROGRESS = APP_DIR / "data" / "cache" / "dict-progress.json"
+DICT_DB = DATA_DIR / "dict.sqlite"
+DICT_PROGRESS = DATA_DIR / "cache" / "dict-progress.json"
 DICT_BUILDER = Path(__file__).resolve().parent / "dict_build.py"
 DICT_MIN_ROWS = 200000
 _build_proc = None
@@ -338,6 +352,36 @@ def app_is_foreground():
     return any(n.lower() in title for n in TITLE_MATCH)
 
 
+def open_window(url, width=1360, height=920):
+    """用 Edge 的「应用窗口」打开：没有地址栏和标签栏，看起来就是个本地程序。
+    用同一个 Edge 配置文件，所以原来的 localStorage 生词本照样能用。"""
+    if os.name != "nt":
+        webbrowser.open(url)
+        return False
+    cands = []
+    for env in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+        base = os.environ.get(env)
+        if base:
+            cands.append(Path(base) / "Microsoft" / "Edge" / "Application" / "msedge.exe")
+    for exe in cands:
+        if exe.exists():
+            try:
+                subprocess.Popen(
+                    [str(exe), "--app=%s" % url, "--window-size=%d,%d" % (width, height)],
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                log("已用应用窗口打开界面：%s" % url)
+                return True
+            except Exception as exc:
+                log("应用窗口启动失败：%s" % exc)
+    try:
+        os.startfile(url)
+        log("已用默认浏览器打开界面：%s" % url)
+        return True
+    except Exception:
+        return webbrowser.open(url)
+
+
 # ---------------------------------------------------------------------------
 # 剪贴板
 # ---------------------------------------------------------------------------
@@ -505,7 +549,7 @@ def dict_build_async():
 # ---------------------------------------------------------------------------
 # 联网词典（有道公开词条接口 · 结果缓存到本地，查过的词第二次不再联网）
 # ---------------------------------------------------------------------------
-ONLINE_DB = APP_DIR / "data" / "cache" / "online.sqlite"
+ONLINE_DB = DATA_DIR / "cache" / "online.sqlite"
 ONLINE_TTL = 30 * 86400
 ONLINE_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 LithoWord/1.3"
 
@@ -623,6 +667,40 @@ def online_cache_count():
 
 
 # ---------------------------------------------------------------------------
+# 生词本本地副本：网页每改一次就写一份 JSON 到 data/store.json
+# 好处：清浏览器缓存、换浏览器、或者用 exe 窗口打开时，词还在。
+# ---------------------------------------------------------------------------
+STORE_LOCK = threading.Lock()
+
+
+def store_load():
+    try:
+        if not STORE_PATH.exists():
+            return None
+        data = json.loads(STORE_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) and isinstance(data.get("words"), list) else None
+    except Exception as exc:
+        log("读取本地生词本失败：%s" % exc)
+        return None
+
+
+def store_save(obj):
+    """先写 .tmp 再替换，断电也不会留下半个文件。"""
+    if not isinstance(obj, dict) or not isinstance(obj.get("words"), list):
+        return False, 0, "格式不对：需要带 words 数组的对象"
+    with STORE_LOCK:
+        try:
+            STORE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = STORE_PATH.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+            os.replace(str(tmp), str(STORE_PATH))
+            return True, STORE_PATH.stat().st_size, ""
+        except Exception as exc:
+            log("写入本地生词本失败：%s" % exc)
+            return False, 0, str(exc)
+
+
+# ---------------------------------------------------------------------------
 # HTTP：静态站点 + 取词接口
 # ---------------------------------------------------------------------------
 class Handler(SimpleHTTPRequestHandler):
@@ -669,6 +747,14 @@ class Handler(SimpleHTTPRequestHandler):
                 PAGE_LAST = time.time() - PAGE_IDLE + BYE_GRACE
                 log("网页正在关闭，%d 秒内没有新心跳就退出助手" % BYE_GRACE)
             self._json({"ok": True})
+            return
+        if path == "/api/store":
+            ok, size, err = store_save(body)
+            if ok:
+                words = len(body.get("words") or [])
+                log("生词本已存到本地：%d 个词，%d 字节" % (words, size))
+            self._json({"ok": ok, "bytes": size, "error": err, "path": str(STORE_PATH)},
+                       200 if ok else 400)
             return
         if path == "/api/config":
             ok, msg = apply_config(body)
@@ -719,6 +805,12 @@ class Handler(SimpleHTTPRequestHandler):
             return
         if path == "/api/ping":
             self._json({"ok": True, "time": time.time()})
+            return
+        if path == "/api/store":
+            data = store_load()
+            self._json({"ok": True, "exists": bool(data), "data": data,
+                        "mtime": (STORE_PATH.stat().st_mtime if STORE_PATH.exists() else 0),
+                        "path": str(STORE_PATH)})
             return
         if path == "/api/dict":
             qs = parse_qs(parsed.query)
@@ -913,17 +1005,27 @@ def main():
         except Exception:
             pass
 
+    for d in (DATA_DIR, DATA_DIR / "cache", CFG_DIR):
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+
     PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
     atexit.register(cleanup)
 
-    log("岩语 LithoWord 取词助手 v%s 启动（pid %d）" % (VERSION, os.getpid()))
+    log("岩语 LithoWord 取词助手 v%s 启动（pid %d%s）"
+        % (VERSION, os.getpid(), "，exe 模式" if FROZEN else ""))
     httpd = serve()
     if httpd is None:
-        # 已有实例：直接把浏览器叫出来
-        focus_app() or webbrowser.open("http://127.0.0.1:%d/" % PORT)
+        # 已有实例：把窗口叫出来就行
+        if not focus_app():
+            open_window("http://127.0.0.1:%d/" % PORT)
         return 0
 
     threading.Thread(target=page_watchdog, name="page-watch", daemon=True).start()
+    if WINDOW_MODE and CFG.get("openBrowser", True):
+        threading.Timer(0.6, lambda: open_window("http://127.0.0.1:%d/" % PORT)).start()
     hooked = install_hook()
     if hooked:
         try:

@@ -137,6 +137,7 @@
   let elCat = "all";     // 元素类别筛选
   let elRank = "all";    // 常见度筛选：all / A / B / mine
   let agentOnline = false;
+  let bootSynced = false;
   /* 助手侧的真实配置（以助手为准，网页只负责改它） */
   let agentCfg = { hotkey: "", hotkeyLabel: "", exitWhenPageCloses: null, pageIdleSeconds: 90 };
   const HOTKEY_PRESETS = [
@@ -199,10 +200,72 @@
 
   function save() {
     try {
+      store.meta = store.meta || {};
+      store.meta.savedAt = nowISO() + "T" + new Date().toTimeString().slice(0, 8);
       localStorage.setItem(KEY, JSON.stringify(store));
     } catch (e) {
       toast("本地存储写入失败：可能空间已满", "err");
     }
+    pushStore();
+  }
+
+  /* 同时往助手那边写一份 data/store.json：清浏览器缓存、换浏览器都不丢 */
+  let storeSyncTimer = null;
+  function postStore(keepalive) {
+    if (!agentOnline || !store) return;
+    try {
+      fetch(agentBase() + "/api/store", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(store),
+        keepalive: !!keepalive
+      }).catch(function () { /* 助手没开就算了 */ });
+    } catch (e) { /* 忽略 */ }
+  }
+  function pushStore() {
+    if (!agentOnline || !store) return;
+    clearTimeout(storeSyncTimer);
+    storeSyncTimer = setTimeout(function () { postStore(false); }, 400);
+  }
+  /* 关窗口/切到后台时立刻补一次，避免 debounce 还没到就没了 */
+  function flushStore() {
+    if (!agentOnline || !store) return;
+    clearTimeout(storeSyncTimer);
+    postStore(true);
+  }
+
+  function pullStore() {
+    try {
+      if (sessionStorage.getItem("litho:noPull") === "1") return;
+    } catch (e) { /* 忽略 */ }
+    fetch(agentBase() + "/api/store?ts=" + Date.now(), { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || !j.ok || !j.data || !Array.isArray(j.data.words) || !j.data.words.length) return;
+        store = j.data;
+        store.settings = Object.assign({}, DEFAULT_SETTINGS, store.settings || {});
+        store.sources = store.sources || [];
+        store.log = store.log || [];
+        store.meta = store.meta || {};
+        try { localStorage.setItem(KEY, JSON.stringify(store)); } catch (e) { /* 忽略 */ }
+        render();
+        toast("已从本地 store.json 恢复 " + store.words.length + " 个词", "ok");
+      })
+      .catch(function () { /* 助手没开就算了 */ });
+  }
+
+  /* ======================================================================
+     剑桥词典：离线词典只给最基本的释义，想看用法、搭配、更多例句就跳过去
+     ====================================================================== */
+  const CAMBRIDGE_BASE = "https://dictionary.cambridge.org/dictionary/english-chinese-simplified/";
+  function camURL(term) {
+    const w = String(term || "").trim().toLowerCase().replace(/\s+/g, "-");
+    return w ? CAMBRIDGE_BASE + encodeURIComponent(w) : "https://dictionary.cambridge.org/";
+  }
+  function camLink(term, label, cls) {
+    return '<a class="cam-link ' + (cls || "") + '" href="' + esc(camURL(term)) +
+      '" target="_blank" rel="noopener noreferrer" title="在剑桥词典里查这个词">' +
+      esc(label || "想了解更多") + ' <span class="cam-arrow">↗</span></a>';
   }
 
   /* ======================================================================
@@ -292,12 +355,45 @@
 
   /* 开发用：?reset=1 清空本地数据并回到干净示例 */
   if (new URLSearchParams(location.search).get("reset") === "1") {
-    try { localStorage.removeItem(KEY); } catch (e) { /* 忽略 */ }
+    try {
+      localStorage.removeItem(KEY);
+      sessionStorage.setItem("litho:noPull", "1");
+    } catch (e) { /* 忽略 */ }
     location.replace(location.pathname);
   }
 
   store = load();
+  const freshBoot = !store;
   if (!store) { store = seedStore(); save(); }
+  if (freshBoot) pullStore();   // 浏览器里没数据（比如换了窗口/清了缓存）就从 store.json 找回
+
+  /* 启动时和 data/store.json 对一次账：谁新用谁，缺的那份补上。
+     这样第一次打开 exe 就会立刻落一份本地副本，之后两边始终一致。 */
+  function bootSync() {
+    if (!agentOnline || !store) return;
+    fetch(agentBase() + "/api/store?ts=" + Date.now(), { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || !j.ok) return;
+        const localAt = String((store.meta && store.meta.savedAt) || "");
+        const rdata = j.data;
+        const remoteAt = String((rdata && rdata.meta && rdata.meta.savedAt) || "");
+        const remoteOk = !!(rdata && Array.isArray(rdata.words) && rdata.words.length);
+        if (remoteOk && remoteAt > localAt) {
+          store = rdata;
+          store.settings = Object.assign({}, DEFAULT_SETTINGS, store.settings || {});
+          store.sources = store.sources || [];
+          store.log = store.log || [];
+          store.meta = store.meta || {};
+          try { localStorage.setItem(KEY, JSON.stringify(store)); } catch (e) { /* 忽略 */ }
+          render();
+          toast("已按 store.json 里的较新版本同步 " + store.words.length + " 个词", "ok");
+          return;
+        }
+        if (localAt > remoteAt || !remoteOk) postStore(false);
+      })
+      .catch(function () { /* 助手没开就算了 */ });
+  }
 
   /* ======================================================================
      统计
@@ -943,6 +1039,7 @@
         '<span class="src">' + (s ? esc(shortTitle(s)) : "未关联文献") + (c.page ? " · p." + esc(c.page) : "") +
         (s && s.itemKey ? ' · <a href="#" data-act="zotero" data-key="' + esc(s.itemKey) + '">Zotero 回跳</a>' : "") + "</span></div></div>" : "") +
       (w.tip ? '<div class="field"><span class="k">Usage · 使用提示</span><p class="tiny muted" style="line-height:1.7">' + esc(w.tip) + "</p></div>" : "") +
+      '<div class="field"><span class="k">More · 更多</span>' + camLink(w.term, "在剑桥词典里看这个词") + "</div>" +
       "</div></div>" +
       '<div class="rate">' +
       [1, 2, 3, 4].map(function (r) {
@@ -1379,6 +1476,7 @@
       (e.words.length ? "<section><h4>Collocations · 常见搭配</h4><div class=\"roots\">" +
         e.words.map(function (w) { return '<span class="root"><b>' + esc(w.en) + "</b><span>" + esc(w.zh) + "</span></span>"; }).join("") +
         "</div></section>" : "") +
+      '<section><h4>More · 更多</h4>' + camLink(e.en, "在剑桥词典里看这个词") + "</section>" +
       "</div>" +
       '<div class="drawer-acts">' +
       (have ? '<button class="btn btn-sm btn-primary" data-act="el-word" data-id="' + have.id + '">打开我的词条</button>'
@@ -1579,6 +1677,7 @@
       '<section><h4>Definition · 释义</h4><p style="font-size:14.5px;line-height:1.75">' + esc(w.defZh || "—") + "</p>" +
       (w.defEn ? '<p class="tiny muted" style="margin-top:5px;line-height:1.7">' + esc(w.defEn) + "</p>" : "") +
       (!w.defZh ? '<button class="btn btn-sm btn-ghost" style="margin-top:8px" data-act="dict-fill" data-id="' + w.id + '"><svg style="width:14px;height:14px"><use href="#i-download"/></svg>用离线词典补全</button>' : "") +
+      '<div class="cam-line">' + camLink(w.term, "想了解更多") + '<span class="tiny muted">剑桥词典的释义和例句更全，点开直接查这个词</span></div>' +
       "</section>" +
       (w.dict ? '<section><h4>Dictionary · 词典</h4>' +
         '<div class="kv"><span>词条</span><span>' + esc(w.dict.word || w.term) +
@@ -1629,6 +1728,7 @@
       '<section><h4>Example · 例句</h4><p class="example">' + markTerm(e.exEn, e.term) + '<span class="zh">' + esc(e.exZh) + "</span></p></section>" +
       (e.collocations.length ? '<section><h4>Collocations · 搭配</h4><div class="roots">' + e.collocations.map(function (x) { return '<span class="root"><b>' + esc(x) + "</b></span>"; }).join("") + "</div></section>" : "") +
       (e.tip ? '<section><h4>Usage · 提示</h4><p class="tiny muted" style="line-height:1.75">' + esc(e.tip) + "</p></section>" : "") +
+      '<section><h4>More · 更多</h4>' + camLink(e.term, "在剑桥词典里看这个词") + "</section>" +
       "</div>" +
       '<div class="drawer-acts">' +
       (have ? '<button class="btn btn-sm btn-primary" data-act="open-word" data-id="' + have.id + '">打开我的词条</button>'
@@ -1667,10 +1767,12 @@
 
   /* 收录框里的离线词典实时预览 */
   function dictPreviewHTML(d, term) {
-    if (!d) return '<div class="pv-row tiny muted">词典：取词助手未连接，暂时查不了（双击 启动.bat 可开启）</div>';
+    const camRow = term ? '<div class="pv-row"><span class="pv-k">剑桥</span><span class="steps">' +
+      camLink(term, "想了解更多") + '<span class="tiny muted">　查更全的释义、搭配与例句</span></span></div>' : "";
+    if (!d) return '<div class="pv-row tiny muted">词典：取词助手未连接，暂时查不了（双击 启动.bat 可开启）</div>' + camRow;
     if (!d.found) {
       return '<div class="pv-row"><span class="pv-k">词典</span><span class="tiny muted">离线词典和有道都没查到「' +
-        esc(term) + "」，收录后可以手动补释义</span></div>";
+        esc(term) + "」，收录后可以手动补释义</span></div>" + camRow;
     }
     const forms = String(d.exchange || "").split(/[\s/]+/).filter(Boolean).slice(0, 5)
       .map(function (x) { return x.replace(/^[0-9psdirt]:/, ""); });
@@ -1682,7 +1784,8 @@
       '<div class="pv-row"><span class="pv-k">释义</span><span class="steps">' + esc(dictTransText(d) || "—") + "</span></div>" +
       (forms.length ? '<div class="pv-row"><span class="pv-k">词形</span><span class="steps">' + esc(forms.join(" / ")) + "</span></div>" : "") +
       (ex && ex.en ? '<div class="pv-row"><span class="pv-k">例句</span><span class="steps">' + esc(ex.en) +
-        (ex.zh ? " · " + esc(ex.zh) : "") + "</span></div>" : "");
+        (ex.zh ? " · " + esc(ex.zh) : "") + "</span></div>" : "") +
+      camRow;
   }
 
   async function paintDictPreview(term) {
@@ -1972,6 +2075,10 @@
     clearTimeout(timer);
     const changed = ok !== agentOnline;
     agentOnline = ok;
+    if (changed && ok && !bootSynced) {   /* 第一次连上助手：和 data/store.json 对一次账 */
+      bootSynced = true;
+      setTimeout(bootSync, 250);
+    }
     if (changed) {
       paintAgent();
       if (route.name === "settings") render();
@@ -2722,8 +2829,9 @@
       agentWired = true;
       document.addEventListener("visibilitychange", function () {
         if (!document.hidden) pagePing();
+        else flushStore();
       });
-      window.addEventListener("pagehide", pageBye);
+      window.addEventListener("pagehide", function () { flushStore(); pageBye(); });
       window.addEventListener("beforeunload", pageBye);
       window.addEventListener("pageshow", function (e) { if (e.persisted) byeSent = false; });
     }
