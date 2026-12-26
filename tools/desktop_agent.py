@@ -17,6 +17,7 @@ import ctypes.wintypes as wt
 import json
 import mimetypes
 import os
+import queue
 import re
 import socket
 import sqlite3
@@ -25,6 +26,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 import webbrowser
 from collections import deque
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -49,7 +51,7 @@ CONFIG_PATH = CFG_DIR / "agent_config.json"
 PID_PATH = CFG_DIR / "agent.pid"
 LOG_PATH = CFG_DIR / "agent.log"
 STORE_PATH = DATA_DIR / "store.json"          # 生词本的本地副本（浏览器清缓存也不丢）
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 WINDOW_MODE = FROZEN or os.environ.get("LITHO_WINDOW") == "1"
 
 # 离线词典（ECDICT，由 tools/dict_build.py 生成）
@@ -146,7 +148,7 @@ def load_config():
     cfg = dict(DEFAULTS)
     try:
         if CONFIG_PATH.exists():
-            cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+            cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig")))
     except Exception:
         log("配置文件读取失败，使用默认值", traceback.format_exc())
     return cfg
@@ -240,8 +242,26 @@ BYE_GRACE = 25           # 收到 pagehide 后留多久（够别的标签页发�
 
 INBOX = deque(maxlen=MAX_INBOX)
 INBOX_LOCK = threading.Lock()
+# 已连上的页面（Server-Sent Events）：取词时直接推给每个页面，
+# 不再依赖隐藏标签页里被浏览器降频的 setInterval 轮询。
+SSE_CLIENTS = []          # list[queue.Queue]
+SSE_LOCK = threading.Lock()
 LAST_HEARTBEAT = 0.0
 STARTED_AT = time.time()
+
+
+def broadcast_event(obj):
+    """把一条事件推给所有已连上的页面。返回成功入队的页面数。"""
+    sent = 0
+    with SSE_LOCK:
+        targets = list(SSE_CLIENTS)
+    for q in targets:
+        try:
+            q.put_nowait(obj)
+            sent += 1
+        except Exception:
+            pass
+    return sent
 
 # ---------------------------------------------------------------------------
 # Win32 基础
@@ -730,6 +750,55 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_response(204)
         self.end_headers()
 
+    def _sse_stream(self):
+        """长连接事件流：页面连上后一直挂着，取词时由 broadcast_event 直接推。
+        隐藏标签页里的 setInterval 会被浏览器降频到一分钟一次，靠轮询取词就晚了；
+        事件流在页面切到后台时也能立刻送达（不需要定时器醒来）。"""
+        global PAGE_LAST, BYE_PENDING
+        q = queue.Queue()
+        with SSE_LOCK:
+            SSE_CLIENTS.append(q)
+        self.protocol_version = "HTTP/1.1"
+        try:
+            if BYE_PENDING:
+                BYE_PENDING = False
+                log("网页回来了（事件流已连上），取消退出")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-transform")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(b": connected\n\n")
+            self.wfile.flush()
+            log("页面已连上事件流（共 %d 个页面）" % len(SSE_CLIENTS))
+            while True:
+                try:
+                    ev = q.get(timeout=10)
+                except queue.Empty:
+                    if BYE_PENDING:
+                        # 页面正在关闭 / 刷新：别再给它续命，断开这条流
+                        break
+                    PAGE_LAST = time.time()
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                    continue
+                if ev is None:
+                    break
+                data = json.dumps(ev, ensure_ascii=False)
+                self.wfile.write(("data: " + data + "\n\n").encode("utf-8"))
+                self.wfile.flush()
+        except Exception:
+            pass
+        finally:
+            self.close_connection = True
+            with SSE_LOCK:
+                try:
+                    SSE_CLIENTS.remove(q)
+                except ValueError:
+                    pass
+
     def do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path
@@ -762,6 +831,12 @@ class Handler(SimpleHTTPRequestHandler):
                         "hotkeyLabel": COMBO_LABEL, "exitWhenPageCloses": EXIT_ON_PAGE_CLOSE,
                         "pageIdleSeconds": PAGE_IDLE, "presets": HOTKEY_PRESETS},
                        code=200 if ok else 400)
+            return
+        if path == "/api/capture/ack":
+            cid = str(body.get("id") or "")
+            if cid:
+                broadcast_event({"type": "done", "id": cid})
+            self._json({"ok": True})
             return
         self._json({"ok": False, "error": "unknown endpoint"}, code=404)
 
@@ -796,6 +871,16 @@ class Handler(SimpleHTTPRequestHandler):
                 "exitWhenPageCloses": EXIT_ON_PAGE_CLOSE, "pageIdleSeconds": PAGE_IDLE,
                 "presets": HOTKEY_PRESETS,
             })
+            return
+        if path == "/api/events":
+            self._sse_stream()
+            return
+        if path == "/api/capture/ack":
+            qs = parse_qs(parsed.query)
+            cid = (qs.get("id") or [""])[0]
+            if cid:
+                broadcast_event({"type": "done", "id": cid})
+            self._json({"ok": True})
             return
         if path == "/api/inbox":
             with INBOX_LOCK:
@@ -887,19 +972,28 @@ def trigger_capture(reason):
                 log("触发取词，但剪贴板是空的")
                 return
             item = {
+                "id": "cap-" + uuid.uuid4().hex[:12],
                 "text": text, "quote": quote, "page": "",
                 "sourceId": "", "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "from": reason,
             }
-            with INBOX_LOCK:
-                INBOX.append(item)
-            if time.time() - LAST_HEARTBEAT < 25:
+            # 先推给所有已连上的页面：隐藏标签页的定时器会被浏览器降频，
+            # 用事件流推送才能立刻弹出「收录一个词」的取词框。
+            sent = broadcast_event({"type": "capture", "item": item})
+            if sent == 0:
+                # 没有事件流连接（旧页面/刚从休眠醒来）：退回轮询收件箱
+                with INBOX_LOCK:
+                    INBOX.append(item)
+            with SSE_LOCK:
+                page_alive = len(SSE_CLIENTS) > 0
+            if sent > 0 or (time.time() - LAST_HEARTBEAT < 25) or page_alive:
+                # 已经有页面在跑：只把窗口带到前面，绝不再开新窗口
                 focus_app()
             elif CFG.get("openBrowser", True):
                 webbrowser.open("http://127.0.0.1:%d/" % PORT)
                 time.sleep(0.4)
                 focus_app()
-            log("已取词：%s" % (text or quote[:40]))
+            log("已取词：%s（推给 %d 个页面）" % (text or quote[:40], sent))
         except Exception:
             log("取词失败", traceback.format_exc())
 

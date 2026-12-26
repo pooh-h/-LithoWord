@@ -18,6 +18,9 @@ Releases 里的 `LithoWord-vX.Y.Z-win.zip` 是**打包好的 exe**：解压 → 
   好处是启动更快、更不容易被杀毒软件盯上。
 - `data` 目录写不进去时（比如解压到了 `C:\Program Files`，或在压缩包里直接双击 exe），
   程序会弹一个说明窗口告诉你具体是哪个路径、该怎么挪，而不是闪一下就没。
+- **连按两次 Tab 会直接在已有页面里弹出「收录一个词」**（v1.5.2 起）：助手改用 SSE 事件流
+  (`/api/events`) 把词推给已打开的页面，不再靠隐藏标签页里会被浏览器降频的轮询；
+  已有页面时绝不会另开新窗口。多个页面同时开着也能同步（一个收录或取消，其余页面自动收起）。
 - 自己从源码重新打一个：`powershell -ExecutionPolicy Bypass -File tools\build_exe.ps1`
   （需要 `pip install pyinstaller`；产物在 `.tmp\dist\` 与 `.tmp\pkg\LithoWord\`，加 `-OneFile` 可打单文件版做对比）
 

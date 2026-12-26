@@ -782,6 +782,24 @@
     $("#drawer").setAttribute("aria-hidden", "true");
     if (!$("#modal").classList.contains("open")) $("#backdrop").classList.remove("open");
   }
+  /* 取词助手推来的取词请求：当前弹窗对应的 id、已处理过的 id */
+  let curCaptureId = null;
+  const capSeen = {};
+  function ackCapture(id) {
+    if (!id) return;
+    try {
+      fetch(agentBase() + "/api/capture/ack?id=" + encodeURIComponent(id), { cache: "no-store", keepalive: true }).catch(function () { /* 助手没开就算了 */ });
+    } catch (e) { /* ignore */ }
+  }
+  function handleCaptureItem(it) {
+    if (!it || (!it.text && !it.quote)) return;
+    if (it.id) {
+      if (capSeen[it.id]) return;
+      capSeen[it.id] = 1;
+    }
+    openCapture({ term: it.text || "", quote: it.quote || "", page: it.page || "", sourceId: it.sourceId || "" }, it.id || null);
+  }
+
   function openModal(html) {
     $("#modalCard").innerHTML = html;
     $("#modal").classList.add("open");
@@ -791,6 +809,7 @@
     if (first) setTimeout(function () { first.focus(); }, 60);
   }
   function closeModal() {
+    if (curCaptureId) { const id = curCaptureId; curCaptureId = null; ackCapture(id); }
     $("#modal").classList.remove("open");
     $("#modal").setAttribute("aria-hidden", "true");
     if (!drawerOpen) $("#backdrop").classList.remove("open");
@@ -1817,7 +1836,9 @@
     if (live) live.innerHTML = dictPreviewHTML(d, t);
   }
 
-  function openCapture(prefill) {
+  function openCapture(prefill, capId) {
+    if (curCaptureId && curCaptureId !== capId) ackCapture(curCaptureId);
+    curCaptureId = capId || null;
     const p = prefill || {};
     const opts = store.sources.map(function (s) {
       return '<option value="' + s.id + '"' + (p.sourceId === s.id ? " selected" : "") + ">" + esc(shortTitle(s)) + "</option>";
@@ -2075,10 +2096,12 @@
     clearTimeout(timer);
     const changed = ok !== agentOnline;
     agentOnline = ok;
+    if (ok) connectEvents();
     if (changed && ok && !bootSynced) {   /* 第一次连上助手：和 data/store.json 对一次账 */
       bootSynced = true;
       setTimeout(bootSync, 250);
     }
+    if (changed && ok) pollInbox();
     if (changed) {
       paintAgent();
       if (route.name === "settings") render();
@@ -2132,6 +2155,27 @@
   }
 
 
+  /* 取词推送：助手用事件流把新取到的词推进来，弹窗立刻出现。
+     隐藏的标签页里定时器会被浏览器降频，所以不靠轮询；下面 pollInbox 只做兜底。 */
+  let events = null;
+  function connectEvents() {
+    if (events || typeof EventSource === "undefined") return;
+    try {
+      events = new EventSource(agentBase() + "/api/events");
+    } catch (e) { events = null; return; }
+    events.onmessage = function (ev) {
+      let msg = null;
+      try { msg = JSON.parse(ev.data); } catch (e) { return; }
+      if (!msg) return;
+      if (msg.type === "capture") handleCaptureItem(msg.item);
+      else if (msg.type === "done" && msg.id && curCaptureId === msg.id) {
+        curCaptureId = null;   /* 别的页面已经处理了这词，这边直接收起 */
+        if ($("#modal").classList.contains("open")) closeModal();
+      }
+    };
+    events.onerror = function () { /* EventSource 会自己重连 */ };
+  }
+
   async function pollInbox() {
     if (!agentOnline) return;
     try {
@@ -2139,10 +2183,7 @@
       if (!res.ok) return;
       const data = await res.json();
       const items = (data && data.items) || [];
-      items.forEach(function (it) {
-        if (!it || (!it.text && !it.quote)) return;
-        openCapture({ term: it.text || "", quote: it.quote || "", page: it.page || "", sourceId: it.sourceId || "" });
-      });
+      items.forEach(handleCaptureItem);
     } catch (e) { /* 助手退出后下一轮心跳会置为离线 */ }
   }
 
